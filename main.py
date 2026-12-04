@@ -1,3 +1,4 @@
+
 import os
 import json
 import requests
@@ -6,30 +7,58 @@ from bs4 import BeautifulSoup
 
 TOKEN = os.environ["BOT_TOKEN"]
 CHANNEL = "@JangWatch"
-RSS = "https://rsshub.app/telegram/channel/Ali_bk_8"
+
+RSS = "https://rsshub.rss3.workers.dev/telegram/channel/Ali_bk_8"
+
 STATE_FILE = "sent_posts.json"
 API = f"https://api.telegram.org/bot{TOKEN}"
 
-def send_message(text):
-    r = requests.post(
+
+def load_state():
+    if not os.path.exists(STATE_FILE):
+        return {"latest": None}
+
+    with open(STATE_FILE, "r") as file:
+        return json.load(file)
+
+
+def save_state(state):
+    with open(STATE_FILE, "w") as file:
+        json.dump(state, file)
+
+
+def send_message(message):
+    response = requests.post(
         f"{API}/sendMessage",
         data={
             "chat_id": CHANNEL,
-            "text": text[:4096],
+            "text": message[:4096],
             "disable_web_page_preview": False
         },
         timeout=30
     )
-    r.raise_for_status()
-    return r.json()["ok"]
+
+    response.raise_for_status()
+
+    result = response.json()
+
+    if not result.get("ok"):
+        raise Exception(result)
+
+    return True
+
 
 def publish(entry):
     description = entry.get("description", "")
     soup = BeautifulSoup(description, "html.parser")
+
     text = soup.get_text("\n", strip=True)
     link = entry.get("link", "")
-    message = f"{text}\n\nمنبع: {link}" if text else f"منبع: {link}"
+
+    message = f"{text}\n\nمنبع: {link}"
+
     return send_message(message)
+
 
 def main():
     feed = feedparser.parse(RSS)
@@ -39,30 +68,24 @@ def main():
         return
 
     entries = list(reversed(feed.entries))
-
-    if not os.path.exists(STATE_FILE):
-        latest = entries[-1].get("id") or entries[-1].get("link")
-        with open(STATE_FILE, "w") as f:
-            json.dump({"latest": latest}, f)
-        print("Initialized")
-        return
-
-    with open(STATE_FILE) as f:
-        state = json.load(f)
+    state = load_state()
 
     latest_seen = state.get("latest")
-    ids = [e.get("id") or e.get("link") for e in entries]
 
     if latest_seen is None:
-        entry = entries[-1]
-        if publish(entry):
-            state["latest"] = ids[-1]
-            with open(STATE_FILE, "w") as f:
-                json.dump(state, f)
+        latest = entries[-1]
+        state["latest"] = latest.get("id") or latest.get("link")
+        save_state(state)
+        print("Initialized. Waiting for new posts.")
         return
 
+    ids = [
+        entry.get("id") or entry.get("link")
+        for entry in entries
+    ]
+
     if latest_seen not in ids:
-        print("Previous post not found; skipping")
+        print("Previous post not found. Skipping.")
         return
 
     new_entries = entries[ids.index(latest_seen) + 1:]
@@ -70,10 +93,11 @@ def main():
     for entry in new_entries:
         if publish(entry):
             state["latest"] = entry.get("id") or entry.get("link")
-            with open(STATE_FILE, "w") as f:
-                json.dump(state, f)
+            save_state(state)
+            print("Post sent successfully.")
 
-    print("Finished")
+    print("Finished.")
+
 
 if __name__ == "__main__":
     main()
