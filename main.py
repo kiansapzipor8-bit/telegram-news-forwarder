@@ -1,71 +1,72 @@
 import os
-import time
-import sqlite3
+import json
 import requests
 import feedparser
 from bs4 import BeautifulSoup
-from urllib.parse import urljoin
 
-BOT_TOKEN = os.environ["BOT_TOKEN"]
+TOKEN = os.environ["BOT_TOKEN"]
 CHANNEL = "@JangWatch"
-RSS_URL = "https://rsshub.app/telegram/channel/Ali_bk_8"
+RSS = "https://rsshub.app/telegram/channel/Ali_bk_8"
+STATE_FILE = "sent_posts.json"
 
-db = sqlite3.connect("sent.db", check_same_thread=False)
-db.execute("CREATE TABLE IF NOT EXISTS sent (id TEXT PRIMARY KEY)")
-db.commit()
+API = f"https://api.telegram.org/bot{TOKEN}"
 
-def send(method, data):
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
-    return requests.post(url, data=data, timeout=30).json()
-
-def publish(entry):
-    soup = BeautifulSoup(entry.get("description", ""), "html.parser")
-    text = soup.get_text("\n", strip=True)
-    link = entry.get("link", "")
-    text = (text[:3500] + "\n\n" if text else "") + f"منبع: {link}"
-
-    image = soup.find("img")
-    video = soup.find("video")
-
-    if video and video.get("src"):
-        result = send("sendVideo", {
+def send_message(text):
+    r = requests.post(
+        f"{API}/sendMessage",
+        data={
             "chat_id": CHANNEL,
-            "video": urljoin(link, video["src"]),
-            "caption": text[:1000]
-        })
-    elif image and image.get("src"):
-        result = send("sendPhoto", {
-            "chat_id": CHANNEL,
-            "photo": urljoin(link, image["src"]),
-            "caption": text[:1000]
-        })
-    else:
-        result = send("sendMessage", {
-            "chat_id": CHANNEL,
-            "text": text,
+            "text": text[:4096],
             "disable_web_page_preview": False
-        })
+        },
+        timeout=30
+    )
+    r.raise_for_status()
+    return r.json()["ok"]
 
-    if not result.get("ok"):
-        print("Telegram error:", result)
-        return False
-    return True
+def main():
+    feed = feedparser.parse(RSS)
 
-while True:
-    try:
-        feed = feedparser.parse(RSS_URL)
-        for entry in reversed(feed.entries):
-            post_id = entry.get("id") or entry.get("link")
-            exists = db.execute(
-                "SELECT 1 FROM sent WHERE id=?", (post_id,)
-            ).fetchone()
+    if not feed.entries:
+        print("No RSS entries found")
+        return
 
-            if not exists and publish(entry):
-                db.execute("INSERT INTO sent VALUES (?)", (post_id,))
-                db.commit()
+    # اولین اجرا: فقط آخرین شناسه را ثبت کن؛
+    # خبرهای قدیمی را منتشر نکن.
+    if not os.path.exists(STATE_FILE):
+        latest = feed.entries[0].get("id") or feed.entries[0].get("link")
+        with open(STATE_FILE, "w") as f:
+            json.dump({"latest": latest}, f)
+        print("Initialized without posting old news")
+        return
 
-        print("RSS checked")
-    except Exception as error:
-        print("Error:", error)
+    with open(STATE_FILE) as f:
+        state = json.load(f)
 
-    time.sleep(300)
+    latest_seen = state.get("latest")
+    entries = list(reversed(feed.entries))
+    ids = [e.get("id") or e.get("link") for e in entries]
+
+    if latest_seen not in ids:
+        print("Previous post not found; skipping to avoid duplicates")
+        return
+
+    new_entries = entries[ids.index(latest_seen) + 1:]
+
+    for entry in new_entries:
+        description = entry.get("description", "")
+        soup = BeautifulSoup(description, "html.parser")
+        text = soup.get_text("\n", strip=True)
+        link = entry.get("link", "")
+
+        message = f"{text}\n\nمنبع: {link}" if text else f"منبع: {link}"
+
+        if send_message(message):
+            state["latest"] = entry.get("id") or link
+            with open(STATE_FILE, "w") as f:
+                json.dump(state, f)
+
+    print("Finished")
+
+if __name__ == "__main__":
+    main()
