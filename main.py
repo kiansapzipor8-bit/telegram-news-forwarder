@@ -10,9 +10,8 @@ CHANNEL = "@JangWatch"
 
 RSS = "https://rsshub.rss3.workers.dev/telegram/channel/Ali_bk_8"
 
-STATE_FILE = "sent_posts.json"
 API = f"https://api.telegram.org/bot{TOKEN}"
-
+STATE_FILE = "sent_posts.json"
 MAX_FILE_SIZE = 49 * 1024 * 1024
 
 
@@ -29,66 +28,66 @@ def save_state(state):
         json.dump(state, file)
 
 
+def telegram_request(method, data=None, files=None):
+    response = requests.post(
+        f"{API}/{method}",
+        data=data,
+        files=files,
+        timeout=120
+    )
+
+    response.raise_for_status()
+    result = response.json()
+
+    if not result.get("ok"):
+        raise Exception(result.get("description"))
+
+    return result
+
+
 def send_text(text):
-    chunks = [text[i:i + 4000] for i in range(0, len(text), 4000)]
-
-    for chunk in chunks:
-        response = requests.post(
-            f"{API}/sendMessage",
-            data={
+    for start in range(0, len(text), 4000):
+        telegram_request(
+            "sendMessage",
+            {
                 "chat_id": CHANNEL,
-                "text": chunk
-            },
-            timeout=30
+                "text": text[start:start + 4000]
+            }
         )
-        response.raise_for_status()
-
-        if not response.json().get("ok"):
-            raise Exception(response.text)
 
 
 def extract_content(entry):
-    description = entry.get("description", "")
-    soup = BeautifulSoup(description, "html.parser")
-
-    for element in soup.select(".rsshub-quote"):
-        element.decompose()
+    soup = BeautifulSoup(
+        entry.get("description", ""),
+        "html.parser"
+    )
 
     for element in soup.find_all("blockquote"):
         element.decompose()
 
-    videos = [
-        element.get("src")
-        for element in soup.find_all("video")
-        if element.get("src")
-    ]
+    media = []
 
-    images = [
-        element.get("src")
-        for element in soup.find_all("img")
-        if element.get("src")
-    ]
+    for element in soup.find_all(["video", "img"]):
+        url = element.get("src")
 
-    text_elements = soup.get_text("\n", strip=True)
+        if url and url not in media:
+            media.append(url)
+
+        element.decompose()
+
+    text = soup.get_text("\n", strip=True)
+
     text = "\n".join(
         line.strip()
-        for line in text_elements.splitlines()
+        for line in text.splitlines()
         if line.strip()
     )
-
-    media = []
-    for url in videos + images:
-        if url not in media:
-            media.append(url)
 
     return text, media
 
 
 def send_media(url, caption=""):
-    response = requests.get(
-        url,
-        timeout=60
-    )
+    response = requests.get(url, timeout=90)
     response.raise_for_status()
 
     if len(response.content) > MAX_FILE_SIZE:
@@ -103,36 +102,26 @@ def send_media(url, caption=""):
     else:
         method = "sendPhoto"
         field = "photo"
-        content_type = response.headers.get(
-            "Content-Type", "image/jpeg"
-        )
+        content_type = "image/jpeg"
 
-    result = requests.post(
-        f"{API}/{method}",
-        data={
+    files = {
+        field: (filename, response.content, content_type)
+    }
+
+    telegram_request(
+        method,
+        {
             "chat_id": CHANNEL,
-            "caption": caption
+            "caption": caption[:1024]
         },
-        files={
-            field: (filename, response.content, content_type)
-        },
-        timeout=120
+        files
     )
-
-    result.raise_for_status()
-
-    if not result.json().get("ok"):
-        raise Exception(result.text)
 
 
 def publish(entry):
     text, media = extract_content(entry)
 
-    link = entry.get("link", "")
-    message = text
-
-    if link:
-        message += f"\n\nمنبع: {link}"
+    message = text.strip()
 
     if not message and not media:
         print("Empty post. Skipping.")
@@ -153,6 +142,7 @@ def publish(entry):
         try:
             current_caption = caption if sent_media == 0 else ""
             send_media(url, current_caption)
+
             sent_media += 1
             print("Media sent successfully.")
 
@@ -166,10 +156,12 @@ def publish(entry):
 
 
 def main():
+    print("Checking RSS feed...")
+
     feed = feedparser.parse(RSS)
 
     if not feed.entries:
-        print("No RSS entries found")
+        print("No RSS entries found.")
         return
 
     entries = list(reversed(feed.entries))
@@ -183,10 +175,7 @@ def main():
     latest_seen = state.get("latest")
 
     if latest_seen is None:
-        latest = entries[-1]
-        state["latest"] = (
-            latest.get("id") or latest.get("link")
-        )
+        state["latest"] = ids[-1]
         save_state(state)
         print("Initialized. Waiting for new posts.")
         return
@@ -198,11 +187,11 @@ def main():
     new_entries = entries[ids.index(latest_seen) + 1:]
 
     for entry in new_entries:
+        post_id = entry.get("id") or entry.get("link")
+
         try:
             if publish(entry):
-                state["latest"] = (
-                    entry.get("id") or entry.get("link")
-                )
+                state["latest"] = post_id
                 save_state(state)
                 print("Post published successfully.")
 
