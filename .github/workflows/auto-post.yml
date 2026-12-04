@@ -1,3 +1,4 @@
+
 name: Telegram News Auto Poster
 
 on:
@@ -14,6 +15,8 @@ jobs:
     steps:
       - name: Get repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -33,4 +36,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add sent_posts.json
-          git diff --cached --quiet || (git commit -m "Update posting history" && git push)
+          git diff --cached --quiet && exit 0
+          git commit -m "Update posting history"
+          git pull --rebase origin main
+          git push origin main
