@@ -9,8 +9,8 @@ TOKEN = os.environ["BOT_TOKEN"]
 CHANNEL = "@JangWatch"
 
 RSS = "https://rsshub.rss3.workers.dev/telegram/channel/Ali_bk_8"
-
 API = f"https://api.telegram.org/bot{TOKEN}"
+
 STATE_FILE = "sent_posts.json"
 MAX_FILE_SIZE = 49 * 1024 * 1024
 
@@ -40,7 +40,7 @@ def telegram_request(method, data=None, files=None):
     result = response.json()
 
     if not result.get("ok"):
-        raise Exception(result.get("description"))
+        raise Exception(result.get("description", "Telegram error"))
 
     return result
 
@@ -61,9 +61,6 @@ def extract_content(entry):
         entry.get("description", ""),
         "html.parser"
     )
-
-    for element in soup.find_all("blockquote"):
-        element.decompose()
 
     media = []
 
@@ -104,23 +101,20 @@ def send_media(url, caption=""):
         field = "photo"
         content_type = "image/jpeg"
 
-    files = {
-        field: (filename, response.content, content_type)
-    }
-
     telegram_request(
         method,
         {
             "chat_id": CHANNEL,
             "caption": caption[:1024]
         },
-        files
+        {
+            field: (filename, response.content, content_type)
+        }
     )
 
 
 def publish(entry):
     text, media = extract_content(entry)
-
     message = text.strip()
 
     if not message and not media:
@@ -156,7 +150,7 @@ def publish(entry):
 
 
 def main():
-    print("Checking RSS feed...")
+    print("Checking RSS...")
 
     feed = feedparser.parse(RSS)
 
@@ -172,19 +166,27 @@ def main():
         for entry in entries
     ]
 
-    latest_seen = state.get("latest")
+    latest = state.get("latest")
 
-    if latest_seen is None:
+    if latest is None:
         state["latest"] = ids[-1]
         save_state(state)
         print("Initialized. Waiting for new posts.")
         return
 
-    if latest_seen not in ids:
-        print("Previous post not found. Skipping.")
+    if latest not in ids:
+        print("Previous post not found.")
+        print("Updating baseline to newest post.")
+
+        state["latest"] = ids[-1]
+        save_state(state)
         return
 
-    new_entries = entries[ids.index(latest_seen) + 1:]
+    new_entries = entries[ids.index(latest) + 1:]
+
+    if not new_entries:
+        print("No new posts.")
+        return
 
     for entry in new_entries:
         post_id = entry.get("id") or entry.get("link")
