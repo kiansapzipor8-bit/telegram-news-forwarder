@@ -3,7 +3,8 @@ import os
 import json
 import requests
 import feedparser
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, NavigableString, Tag
+from urllib.parse import urlparse
 
 TOKEN = os.environ["BOT_TOKEN"]
 CHANNEL = "@JangWatch"
@@ -45,54 +46,152 @@ def telegram_request(method, data=None, files=None):
     return result
 
 
-def send_text(text):
-    for start in range(0, len(text), 4000):
-        telegram_request(
-            "sendMessage",
-            {
-                "chat_id": CHANNEL,
-                "text": text[start:start + 4000]
-            }
-        )
+def clean_text(text):
+    text = text.replace("\xa0", " ")
+
+    lines = []
+    for line in text.splitlines():
+        line = " ".join(line.split())
+
+        if not line:
+            if lines and lines[-1] != "":
+                lines.append("")
+            continue
+
+        if line.strip() == "Ali BK | EN/FA":
+            continue
+
+        lines.append(line)
+
+    return "\n".join(lines).strip()
+
+
+def get_entry_html(entry):
+    if entry.get("description"):
+        return entry.get("description")
+
+    if entry.get("content"):
+        return entry.content[0].value
+
+    return entry.get("summary", "")
 
 
 def extract_content(entry):
     soup = BeautifulSoup(
-        entry.get("description", ""),
+        get_entry_html(entry),
         "html.parser"
     )
 
-    media = []
+    events = []
+    buffer = []
+    seen_media = set()
 
-    for element in soup.find_all(["video", "img"]):
-        url = element.get("src")
+    def flush_text():
+        text = clean_text("".join(buffer))
+        buffer.clear()
 
-        if url and url not in media:
-            media.append(url)
+        if text:
+            events.append({
+                "type": "text",
+                "value": text
+            })
 
-        element.decompose()
+    def walk(node):
+        if isinstance(node, NavigableString):
+            buffer.append(str(node))
+            return
 
-    text = soup.get_text("\n", strip=True)
+        if not isinstance(node, Tag):
+            return
 
-    text = "\n".join(
-        line.strip()
-        for line in text.splitlines()
-        if line.strip()
-    )
+        name = node.name.lower()
 
-    return text, media
+        if name == "img":
+            url = node.get("src")
+
+            flush_text()
+
+            if url and url not in seen_media:
+                seen_media.add(url)
+                events.append({
+                    "type": "photo",
+                    "value": url
+                })
+
+            return
+
+        if name == "video":
+            url = node.get("src")
+
+            if not url:
+                source = node.find("source")
+                if source:
+                    url = source.get("src")
+
+            flush_text()
+
+            if url and url not in seen_media:
+                seen_media.add(url)
+                events.append({
+                    "type": "video",
+                    "value": url
+                })
+
+            return
+
+        if name == "br":
+            buffer.append("\n")
+            return
+
+        block_tags = {
+            "p", "div", "blockquote",
+            "li", "h1", "h2", "h3"
+        }
+
+        if name in block_tags and buffer:
+            if not buffer[-1].endswith("\n"):
+                buffer.append("\n")
+
+        for child in node.children:
+            walk(child)
+
+        if name in block_tags:
+            buffer.append("\n")
+
+    for child in soup.contents:
+        walk(child)
+
+    flush_text()
+
+    return events
 
 
-def send_media(url, caption=""):
+def send_text(text):
+    while text:
+        chunk = text[:4000]
+        text = text[4000:]
+
+        telegram_request(
+            "sendMessage",
+            {
+                "chat_id": CHANNEL,
+                "text": chunk
+            }
+        )
+
+        print("Text sent successfully.")
+
+
+def send_media(url, media_type):
     response = requests.get(url, timeout=90)
     response.raise_for_status()
 
     if len(response.content) > MAX_FILE_SIZE:
         raise Exception("Media file is too large")
 
-    filename = url.split("?")[0].split("/")[-1]
+    filename = urlparse(url).path.split("/")[-1]
 
-    if filename.lower().endswith(".mp4"):
+    if media_type == "video":
         method = "sendVideo"
         field = "video"
         content_type = "video/mp4"
@@ -104,49 +203,35 @@ def send_media(url, caption=""):
     telegram_request(
         method,
         {
-            "chat_id": CHANNEL,
-            "caption": caption[:1024]
+            "chat_id": CHANNEL
         },
         {
-            field: (filename, response.content, content_type)
+            field: (filename or "media", response.content, content_type)
         }
     )
 
+    print(media_type, "sent successfully.")
+
 
 def publish(entry):
-    text, media = extract_content(entry)
-    message = text.strip()
+    events = extract_content(entry)
 
-    if not message and not media:
+    if not events:
         print("Empty post. Skipping.")
         return False
 
-    if not media:
-        send_text(message)
-        return True
+    for event in events:
+        if event["type"] == "text":
+            send_text(event["value"])
 
-    caption = message if len(message) <= 1024 else ""
+        else:
+            send_media(
+                event["value"],
+                event["type"]
+            )
 
-    if message and not caption:
-        send_text(message)
-
-    sent_media = 0
-
-    for url in media:
-        try:
-            current_caption = caption if sent_media == 0 else ""
-            send_media(url, current_caption)
-
-            sent_media += 1
-            print("Media sent successfully.")
-
-        except Exception as error:
-            print("Media error:", error)
-
-    if sent_media == 0 and caption:
-        send_text(message)
-
-    return sent_media > 0 or bool(message)
+    print("Post published successfully.")
+    return True
 
 
 def main():
@@ -176,10 +261,7 @@ def main():
 
     if latest not in ids:
         print("Previous post not found.")
-        print("Updating baseline to newest post.")
-
-        state["latest"] = ids[-1]
-        save_state(state)
+        print("Keeping previous history. No posts skipped.")
         return
 
     new_entries = entries[ids.index(latest) + 1:]
@@ -195,7 +277,6 @@ def main():
             if publish(entry):
                 state["latest"] = post_id
                 save_state(state)
-                print("Post published successfully.")
 
         except Exception as error:
             print("Post error:", error)
